@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -144,6 +145,100 @@ describe('ConnectionsService', () => {
         service.sendRequest(sender, { receiverId: receiver, introMessage: 'Hi' }),
       ).rejects.toThrow(NotFoundException);
     });
+
+    it('throws when sender missing', async () => {
+      repo.userExists.mockImplementation(async (id) => id === receiver);
+
+      await expect(
+        service.sendRequest(sender, { receiverId: receiver, introMessage: 'Hi' }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('rejects duplicate pending request', async () => {
+      repo.userExists.mockResolvedValue(true);
+      repo.findProfessionalConnection.mockResolvedValue(null);
+      repo.findPendingRequestBetween.mockResolvedValue(
+        Object.assign(new ConnectionRequest(), { id: 'p' }),
+      );
+
+      await expect(
+        service.sendRequest(sender, { receiverId: receiver, introMessage: 'Hi' }),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('allows new request after cooldown when decline is old', async () => {
+      repo.userExists.mockResolvedValue(true);
+      repo.findProfessionalConnection.mockResolvedValue(null);
+      repo.findPendingRequestBetween.mockResolvedValue(null);
+      const oldDecline = Object.assign(new ConnectionRequest(), {
+        respondedAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000),
+      });
+      repo.findLatestDeclinedBetween.mockResolvedValue(oldDecline);
+      const saved = Object.assign(new ConnectionRequest(), {
+        id: 'req-new',
+        senderId: sender,
+        receiverId: receiver,
+        introMessage: 'Hi',
+        status: ConnectionRequestStatus.PENDING,
+        createdAt: new Date(),
+        respondedAt: null,
+      });
+      repo.saveRequest.mockResolvedValue(saved);
+
+      await service.sendRequest(sender, { receiverId: receiver, introMessage: 'Hi again' });
+      expect(repo.saveRequest).toHaveBeenCalled();
+    });
+
+    it('truncates long intro in notification preview', async () => {
+      repo.userExists.mockResolvedValue(true);
+      repo.findProfessionalConnection.mockResolvedValue(null);
+      repo.findPendingRequestBetween.mockResolvedValue(null);
+      repo.findLatestDeclinedBetween.mockResolvedValue(null);
+      const longIntro = `x`.repeat(150);
+      const saved = Object.assign(new ConnectionRequest(), {
+        id: 'req-1',
+        senderId: sender,
+        receiverId: receiver,
+        introMessage: longIntro,
+        status: ConnectionRequestStatus.PENDING,
+        createdAt: new Date(),
+        respondedAt: null,
+      });
+      repo.saveRequest.mockResolvedValue(saved);
+
+      await service.sendRequest(sender, { receiverId: receiver, introMessage: longIntro });
+      expect(notifications.createNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: expect.stringMatching(/\.\.\.$/),
+        }),
+      );
+    });
+
+    it('warns when notification path exceeds SLA', async () => {
+      const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const nowSpy = jest.spyOn(Date, 'now').mockReturnValueOnce(1_000).mockReturnValueOnce(7_000);
+
+      repo.userExists.mockResolvedValue(true);
+      repo.findProfessionalConnection.mockResolvedValue(null);
+      repo.findPendingRequestBetween.mockResolvedValue(null);
+      repo.findLatestDeclinedBetween.mockResolvedValue(null);
+      const saved = Object.assign(new ConnectionRequest(), {
+        id: 'req-1',
+        senderId: sender,
+        receiverId: receiver,
+        introMessage: 'Hi',
+        status: ConnectionRequestStatus.PENDING,
+        createdAt: new Date(),
+        respondedAt: null,
+      });
+      repo.saveRequest.mockResolvedValue(saved);
+
+      await service.sendRequest(sender, { receiverId: receiver, introMessage: 'Hi' });
+      expect(warnSpy).toHaveBeenCalled();
+
+      warnSpy.mockRestore();
+      nowSpy.mockRestore();
+    });
   });
 
   describe('acceptRequest', () => {
@@ -188,6 +283,60 @@ describe('ConnectionsService', () => {
 
       await expect(service.acceptRequest(third, 'r1')).rejects.toThrow(ForbiddenException);
     });
+
+    it('throws when request not found', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(null);
+      await expect(service.acceptRequest(receiver, 'missing')).rejects.toThrow(NotFoundException);
+    });
+
+    it('throws when request not pending', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(
+        Object.assign(new ConnectionRequest(), {
+          senderId: sender,
+          receiverId: receiver,
+          status: ConnectionRequestStatus.DECLINED,
+        }),
+      );
+      await expect(service.acceptRequest(receiver, 'r1')).rejects.toThrow(BadRequestException);
+    });
+
+    it('throws when already connected at accept time', async () => {
+      const req = Object.assign(new ConnectionRequest(), {
+        id: 'r1',
+        senderId: sender,
+        receiverId: receiver,
+        status: ConnectionRequestStatus.PENDING,
+      });
+      repo.findConnectionRequestById.mockResolvedValue(req);
+      repo.findProfessionalConnection.mockResolvedValue({} as ProfessionalConnection);
+      await expect(service.acceptRequest(receiver, 'r1')).rejects.toThrow(ConflictException);
+    });
+
+    it('uses savedConn when reload returns null', async () => {
+      const req = Object.assign(new ConnectionRequest(), {
+        id: 'r1',
+        senderId: sender,
+        receiverId: receiver,
+        status: ConnectionRequestStatus.PENDING,
+      });
+      repo.findConnectionRequestById.mockResolvedValue(req);
+      const [one, two] = canonicalPair(sender, receiver);
+      const savedConn = Object.assign(new ProfessionalConnection(), {
+        id: 'c1',
+        userOneId: one,
+        userTwoId: two,
+        connectedAt: new Date(),
+        mutualCount: 0,
+      });
+      repo.findProfessionalConnection.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      repo.countMutualProfessionals.mockResolvedValue(0);
+      repo.saveConnection.mockResolvedValue(savedConn);
+      repo.refreshMutualCountsForUsers.mockResolvedValue(undefined);
+      repo.saveRequest.mockImplementation(async (r) => r);
+
+      const out = await service.acceptRequest(receiver, 'r1');
+      expect(out.id).toBe('c1');
+    });
   });
 
   describe('declineRequest', () => {
@@ -207,6 +356,33 @@ describe('ConnectionsService', () => {
       expect(out.status).toBe(ConnectionRequestStatus.DECLINED);
       expect(req.respondedAt).toBeInstanceOf(Date);
     });
+
+    it('throws when not found', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(null);
+      await expect(service.declineRequest(receiver, 'x')).rejects.toThrow(NotFoundException);
+    });
+
+    it('forbids non-receiver', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(
+        Object.assign(new ConnectionRequest(), {
+          senderId: sender,
+          receiverId: receiver,
+          status: ConnectionRequestStatus.PENDING,
+        }),
+      );
+      await expect(service.declineRequest(third, 'r1')).rejects.toThrow(ForbiddenException);
+    });
+
+    it('rejects non-pending', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(
+        Object.assign(new ConnectionRequest(), {
+          senderId: sender,
+          receiverId: receiver,
+          status: ConnectionRequestStatus.ACCEPTED,
+        }),
+      );
+      await expect(service.declineRequest(receiver, 'r1')).rejects.toThrow(BadRequestException);
+    });
   });
 
   describe('withdrawRequest', () => {
@@ -224,6 +400,33 @@ describe('ConnectionsService', () => {
 
       const out = await service.withdrawRequest(sender, 'r1');
       expect(out.status).toBe(ConnectionRequestStatus.WITHDRAWN);
+    });
+
+    it('forbids non-sender', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(
+        Object.assign(new ConnectionRequest(), {
+          senderId: sender,
+          receiverId: receiver,
+          status: ConnectionRequestStatus.PENDING,
+        }),
+      );
+      await expect(service.withdrawRequest(receiver, 'r1')).rejects.toThrow(ForbiddenException);
+    });
+
+    it('throws when not found', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(null);
+      await expect(service.withdrawRequest(sender, 'x')).rejects.toThrow(NotFoundException);
+    });
+
+    it('rejects non-pending', async () => {
+      repo.findConnectionRequestById.mockResolvedValue(
+        Object.assign(new ConnectionRequest(), {
+          senderId: sender,
+          receiverId: receiver,
+          status: ConnectionRequestStatus.ACCEPTED,
+        }),
+      );
+      await expect(service.withdrawRequest(sender, 'r1')).rejects.toThrow(BadRequestException);
     });
   });
 
@@ -256,6 +459,36 @@ describe('ConnectionsService', () => {
       expect(out[0].mutualCount).toBe(5);
       expect(out[1].mutualCount).toBe(1);
     });
+
+    it('sorts by connectedAt asc', async () => {
+      const [sr1, sr2] = canonicalPair(sender, receiver);
+      const [st1, st2] = canonicalPair(sender, third);
+      const rows = [
+        Object.assign(new ProfessionalConnection(), {
+          id: '1',
+          userOneId: sr1,
+          userTwoId: sr2,
+          connectedAt: new Date('2021-01-01'),
+          mutualCount: 1,
+        }),
+        Object.assign(new ProfessionalConnection(), {
+          id: '2',
+          userOneId: st1,
+          userTwoId: st2,
+          connectedAt: new Date('2020-01-01'),
+          mutualCount: 1,
+        }),
+      ];
+      repo.findAllConnectionsForUser.mockResolvedValue(rows);
+
+      const out = await service.getConnections(sender, {
+        sortBy: ConnectionListSortField.CONNECTED_AT,
+        order: 'asc',
+      });
+      expect(new Date(out[0].connectedAt).getTime()).toBeLessThan(
+        new Date(out[1].connectedAt).getTime(),
+      );
+    });
   });
 
   describe('getConnectionRequests', () => {
@@ -280,6 +513,22 @@ describe('ConnectionsService', () => {
       const ids = await service.getMutualConnections(sender, receiver);
       expect(ids).toEqual([third]);
     });
+
+    it('rejects when other is self', async () => {
+      await expect(service.getMutualConnections(sender, sender)).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects when not connected', async () => {
+      repo.findProfessionalConnection.mockResolvedValue(null);
+      await expect(service.getMutualConnections(sender, receiver)).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('getConnectionCount', () => {
+    it('returns row count', async () => {
+      repo.findAllConnectionsForUser.mockResolvedValue([{} as ProfessionalConnection, {} as ProfessionalConnection]);
+      await expect(service.getConnectionCount(sender)).resolves.toBe(2);
+    });
   });
 
   describe('removeConnection', () => {
@@ -292,6 +541,15 @@ describe('ConnectionsService', () => {
       await service.removeConnection(sender, receiver);
       expect(repo.deleteProfessionalConnection).toHaveBeenCalledWith(one, two);
       expect(repo.refreshMutualCountsForUsers).toHaveBeenCalledWith([sender, receiver]);
+    });
+
+    it('rejects when peer is self', async () => {
+      await expect(service.removeConnection(sender, sender)).rejects.toThrow(BadRequestException);
+    });
+
+    it('throws when no connection', async () => {
+      repo.findProfessionalConnection.mockResolvedValue(null);
+      await expect(service.removeConnection(sender, receiver)).rejects.toThrow(NotFoundException);
     });
   });
 });
